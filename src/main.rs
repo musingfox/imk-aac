@@ -5,7 +5,10 @@ mod picker;
 mod requester;
 mod storage;
 
+use std::fmt::Display;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ap_client::{
     ConnectionStore, CredentialRequestReply, DefaultProxyClient, FingerprintVerificationReply,
@@ -27,6 +30,8 @@ const PROVIDER: &str = "Bitwarden";
 // How long `imk run --agent` waits for a touch (measured), so the panel's
 // countdown ends with it.
 const TOUCH_TIMEOUT_SECS: u64 = 30;
+// Matches the LaunchAgent's ThrottleInterval.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before any runtime or logging: this copy only exists to become imk get.
@@ -49,9 +54,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if FileIdentityStorage::load_fingerprint(STORAGE_NAME)?.is_none() {
         return Err("no identity in ~/.access-protocol; pair once with `aac listen` first".into());
     }
-    let identity = Box::new(FileIdentityStorage::load_or_generate(STORAGE_NAME)?);
-    let connections = FileConnectionCache::load_or_create(STORAGE_NAME)?;
-    let paired = connections.list().await.len();
+    let paired = FileConnectionCache::load_or_create(STORAGE_NAME)?
+        .list()
+        .await
+        .len();
     if paired == 0 {
         return Err("no paired connection; pair once with `aac listen` first".into());
     }
@@ -73,9 +79,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     };
     vault.boot_sync().await;
 
-    let proxy = Box::new(DefaultProxyClient::from_url(PROXY_URL.to_string()));
-    // No PSK store and no token requests: this listener never opens a new pairing.
-    let handle = UserClient::connect(identity, Box::new(connections), proxy, None, None).await?;
+    // The vault stays unlocked while we wait: exiting would make launchd restart
+    // us and ask for the fingerprint again over a network problem.
+    let handle = connect_with_retry(CONNECT_RETRY_DELAY, || async {
+        // connect consumes these, so each attempt gets fresh ones. Failing to
+        // load them is not a relay problem and stays fatal.
+        let identity = Box::new(FileIdentityStorage::load_or_generate(STORAGE_NAME)?);
+        let connections = FileConnectionCache::load_or_create(STORAGE_NAME)?;
+        let proxy = Box::new(DefaultProxyClient::from_url(PROXY_URL.to_string()));
+        // No PSK store and no token requests: this listener never opens a new pairing.
+        Ok(UserClient::connect(identity, Box::new(connections), proxy, None, None).await)
+    })
+    .await?;
     let _client = handle.client;
     let mut notifications = handle.notifications;
     let mut requests = handle.requests;
@@ -131,6 +146,30 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             },
             else => return Err("client event loop ended".into()),
         }
+    }
+}
+
+/// Retries `attempt` until it connects. The outer `Err` is fatal and returns at
+/// once; the inner `Err` means the relay was unreachable and is retried forever.
+/// Only the first connect needs this: ap-client reconnects by itself afterwards.
+async fn connect_with_retry<T, E, F, Fut>(
+    delay: Duration,
+    mut attempt: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    E: Display,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Result<T, E>, Box<dyn std::error::Error>>>,
+{
+    loop {
+        match attempt().await? {
+            Ok(connected) => return Ok(connected),
+            Err(e) => warn!(
+                "cannot reach the relay, retrying in {}s: {e}",
+                delay.as_secs()
+            ),
+        }
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -209,5 +248,35 @@ async fn touch_approved(query: &str, found: &Found, requester: &Requester) -> bo
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retries_until_connect_succeeds() {
+        let mut calls = 0;
+        let got = connect_with_retry(Duration::ZERO, || {
+            calls += 1;
+            let n = calls;
+            async move { Ok(if n < 3 { Err("offline") } else { Ok(n) }) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, 3);
+    }
+
+    #[tokio::test]
+    async fn fatal_error_is_not_retried() {
+        let mut calls = 0;
+        let res = connect_with_retry(Duration::ZERO, || {
+            calls += 1;
+            async { Err::<Result<(), &str>, _>("bad identity".into()) }
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls, 1);
     }
 }
