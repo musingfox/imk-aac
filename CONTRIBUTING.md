@@ -32,7 +32,7 @@ echo '{"provider":"Bitwarden","item":"example","field":"api-token","picked":fals
 
 The daemon needs a real touch, and immurok shows its overlay differently under launchd than from a shell. So test daemon changes in a temporary LaunchAgent:
 
-1. Put the release `imk-aac` and `imk-aac-panel` in one scratch directory.
+1. Put the release `imk-aac` and `imk-aac-panel` in one scratch directory. The boot unlock's private `Bitwarden` link points at the installed binary, so a scratch copy gates `imk get` directly instead; immurok has answered that with `READ_FAILED`. If the unlock keeps failing, back up the installed binaries and test in place under your regular LaunchAgent.
 2. Unload your regular imk-aac LaunchAgent, so only one listener uses the pairing.
 3. Load a LaunchAgent that runs the scratch binary and logs to a scratch file.
 4. Touch once to unlock, then send a request with a test item:
@@ -41,7 +41,7 @@ The daemon needs a real touch, and immurok shows its overlay differently under l
 aac run --id <test-item>:<field> --env X=password -- /bin/sh -c 'test -n "$X" && echo ok'
 ```
 
-5. Check three outcomes: approved by a touch, denied with the panel's Deny, and denied when nothing is done.
+5. Check four outcomes: approved by a touch, a misread finger that shows an error and waits for another touch, denied with the panel's Deny, and denied when nothing is done.
 6. Unload the test agent and reload your regular one.
 
 ## Commits
