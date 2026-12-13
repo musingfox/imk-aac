@@ -1,14 +1,16 @@
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use ap_client::{CredentialData, CredentialQuery};
 use serde::Deserialize;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
+use tokio::time::Instant;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+use crate::gate::{self, Gated};
 use crate::overlay;
-use crate::panel::{self, Outcome, Panel};
+use crate::panel::{self, Panel};
 use crate::picker::Picker;
 
 // Absolute paths: a planted bw or imk earlier on PATH would otherwise receive
@@ -223,12 +225,6 @@ pub fn exec_master_key_get() -> std::io::Error {
         .exec()
 }
 
-enum Attempt {
-    Released(Zeroizing<String>),
-    Failed,
-    Denied,
-}
-
 /// Why the boot unlock stopped. A denial is a deliberate no, so the caller
 /// must tell it apart from a failure without parsing the message.
 #[derive(Debug, PartialEq, Eq)]
@@ -257,25 +253,46 @@ impl From<String> for UnlockError {
 async fn master_password() -> Result<Zeroizing<String>, UnlockError> {
     for attempt in 1..=UNLOCK_ATTEMPTS {
         info!(attempt, "touch immurok to unlock Bitwarden");
-        let imk = overlay::imk_run_self(IMK, UNLOCK_TEXT, &[IMK, "get", MASTER_KEY_URL])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("cannot run {IMK}: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(crate::TOUCH_TIMEOUT_SECS);
         let panel = Panel::show(&unlock_request()).await;
-        match released(imk, panel, attempt).await {
-            Attempt::Released(master) => return Ok(master),
+        let touch = |delay| async move {
+            tokio::time::sleep(delay).await;
+            let out = overlay::imk_run_self(IMK, UNLOCK_TEXT, &[IMK, "get", MASTER_KEY_URL])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?
+                .wait_with_output()
+                .await?;
+            Ok(master_from(out))
+        };
+        match gate::gate("unlock", touch, panel, deadline).await {
+            Gated::Approved(master) => return Ok(master),
             // Retries are for a BLE link not yet up, not for overriding a no.
-            Attempt::Denied => return Err(UnlockError::Denied),
-            Attempt::Failed => {}
+            Gated::Denied => return Err(UnlockError::Denied),
+            Gated::TimedOut => {}
+            Gated::Failed(e) => return Err(format!("cannot run {IMK}: {e}").into()),
         }
         if attempt < UNLOCK_ATTEMPTS {
             tokio::time::sleep(UNLOCK_RETRY_DELAY).await;
         }
     }
     Err(format!("immurok did not release {MASTER_KEY_URL} after {UNLOCK_ATTEMPTS} attempts").into())
+}
+
+/// Only imk's own success with output releases the password.
+fn master_from(out: Output) -> Result<Zeroizing<String>, Option<i32>> {
+    let master = Zeroizing::new(
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches('\n')
+            .to_string(),
+    );
+    if out.status.success() && !master.is_empty() {
+        return Ok(master);
+    }
+    warn!(code = ?out.status.code(), "unlock touch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Err(out.status.code())
 }
 
 fn unlock_request() -> panel::Request<'static> {
@@ -290,54 +307,6 @@ fn unlock_request() -> panel::Request<'static> {
         query: MASTER_KEY_URL,
         timeout_secs: crate::TOUCH_TIMEOUT_SECS,
         unlock: true,
-    }
-}
-
-/// Only imk's own success releases the password; the panel can end the
-/// attempt, never approve it.
-async fn released(imk: Child, mut panel: Option<Panel>, attempt: u32) -> Attempt {
-    // Returning drops this wait, and kill_on_drop then kills imk.
-    let output = imk.wait_with_output();
-    tokio::pin!(output);
-    loop {
-        tokio::select! {
-            out = &mut output => {
-                if let Some(p) = panel.take() {
-                    p.close().await;
-                }
-                let out = match out {
-                    Ok(out) => out,
-                    Err(e) => {
-                        warn!(attempt, "cannot wait for {IMK}: {e}");
-                        return Attempt::Failed;
-                    }
-                };
-                let master = Zeroizing::new(
-                    String::from_utf8_lossy(&out.stdout)
-                        .trim_end_matches('\n')
-                        .to_string(),
-                );
-                if out.status.success() && !master.is_empty() {
-                    return Attempt::Released(master);
-                }
-                warn!(attempt, code = ?out.status.code(), "unlock attempt failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-                return Attempt::Failed;
-            }
-            outcome = panel::outcome(&mut panel) => match outcome {
-                Outcome::Denied => {
-                    warn!(attempt, "unlock denied by user");
-                    return Attempt::Denied;
-                }
-                Outcome::TimedOut => {
-                    warn!(attempt, "unlock timed out");
-                    return Attempt::Failed;
-                }
-                Outcome::Failed(code) => {
-                    warn!(attempt, ?code, "approval panel failed; touch gate alone");
-                    panel = None;
-                }
-            },
-        }
     }
 }
 
@@ -627,35 +596,24 @@ echo "Not found." >&2; exit 1"#;
         assert!(hit.is_some());
     }
 
-    fn sh(script: &str) -> Child {
-        Command::new("/bin/sh")
+    fn output(script: &str) -> Output {
+        std::process::Command::new("/bin/sh")
             .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .output()
             .unwrap()
     }
 
-    fn panel_exiting(code: i32) -> Option<Panel> {
-        Some(Panel::stub(sh(&format!("exit {code}"))))
-    }
-
-    #[tokio::test]
-    async fn only_imk_success_with_output_releases() {
-        match released(sh("printf 'pw\\n'"), None, 1).await {
-            Attempt::Released(m) => assert_eq!(m.as_str(), "pw"),
-            _ => panic!("not released"),
-        }
-        assert!(matches!(
-            released(sh("printf pw; exit 1"), None, 1).await,
-            Attempt::Failed
-        ));
-        assert!(matches!(
-            released(sh("exit 0"), None, 1).await,
-            Attempt::Failed
-        ));
+    #[test]
+    fn only_imk_success_with_output_releases() {
+        assert_eq!(
+            master_from(output("printf 'pw\\n'")).unwrap().as_str(),
+            "pw"
+        );
+        assert_eq!(
+            master_from(output("printf pw; exit 77")).err(),
+            Some(Some(77))
+        );
+        assert_eq!(master_from(output("exit 0")).err(), Some(Some(0)));
     }
 
     #[test]
@@ -666,30 +624,6 @@ echo "Not found." >&2; exit 1"#;
         // Even a failure that quotes the denial text stays a failure.
         let lookalike = UnlockError::from(UnlockError::Denied.to_string());
         assert!(!matches!(lookalike, UnlockError::Denied));
-    }
-
-    #[tokio::test]
-    async fn panel_deny_ends_the_attempt_before_imk() {
-        let started = std::time::Instant::now();
-        let out = released(sh("sleep 20; printf pw"), panel_exiting(1), 1).await;
-        assert!(matches!(out, Attempt::Denied));
-        assert!(started.elapsed() < Duration::from_secs(10));
-    }
-
-    #[tokio::test]
-    async fn panel_countdown_fails_the_attempt() {
-        let out = released(sh("sleep 20; printf pw"), panel_exiting(2), 1).await;
-        assert!(matches!(out, Attempt::Failed));
-    }
-
-    #[tokio::test]
-    async fn no_panel_exit_approves() {
-        let out = released(sh("sleep 1; exit 1"), panel_exiting(0), 1).await;
-        assert!(matches!(out, Attempt::Failed));
-        match released(sh("sleep 1; printf pw"), panel_exiting(3), 1).await {
-            Attempt::Released(m) => assert_eq!(m.as_str(), "pw"),
-            _ => panic!("a failed panel must leave the touch gate alone"),
-        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::process::Stdio;
 
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tracing::warn;
 
 const BINARY: &str = "imk-aac-panel";
@@ -36,7 +36,11 @@ pub enum Outcome {
     Failed(Option<i32>),
 }
 
-pub struct Panel(Child);
+/// The request goes as the first line on stdin; later lines are events.
+pub struct Panel {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
 
 impl Panel {
     /// None when the panel cannot be shown; the touch gate then works alone.
@@ -55,29 +59,42 @@ impl Panel {
             .spawn()
             .map_err(|e| warn!("cannot run {}: {e}; touch gate alone", path.display()))
             .ok()?;
-        let json = serde_json::to_vec(request).ok()?;
+        let mut json = serde_json::to_vec(request).ok()?;
+        json.push(b'\n');
         let mut stdin = child.stdin.take()?;
         if let Err(e) = stdin.write_all(&json).await {
             warn!("cannot send the request to {BINARY}: {e}; touch gate alone");
             return None;
         }
-        Some(Self(child))
+        Some(Self {
+            child,
+            stdin: Some(stdin),
+        })
+    }
+
+    /// Tells the user the last touch was not recognised.
+    pub async fn misread(&mut self) {
+        if let Some(stdin) = self.stdin.as_mut()
+            && let Err(e) = stdin.write_all(b"misread\n").await
+        {
+            warn!("cannot tell {BINARY} about the misread: {e}");
+        }
     }
 
     pub async fn close(mut self) {
-        let _ = self.0.kill().await;
+        let _ = self.child.kill().await;
     }
 
     #[cfg(test)]
     pub fn stub(child: Child) -> Self {
-        Self(child)
+        Self { child, stdin: None }
     }
 }
 
 /// Waits for the panel's answer; never resolves without a panel, so a select
 /// on it leaves the touch gate alone.
 pub async fn outcome(panel: &mut Option<Panel>) -> Outcome {
-    let Some(Panel(child)) = panel else {
+    let Some(Panel { child, .. }) = panel else {
         return std::future::pending().await;
     };
     match child.wait().await.map(|s| s.code()) {

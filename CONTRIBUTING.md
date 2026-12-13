@@ -22,7 +22,7 @@ Unit tests do not touch immurok, Bitwarden or the network.
 
 ## Try the panel alone
 
-The panel reads one JSON request on stdin. It exits 1 on Deny, 2 when the countdown ends and 3 on bad input.
+The panel reads one JSON request as the first line on stdin; each later `misread` line shows a failed touch. It exits 1 on Deny, 2 when the countdown ends and 3 on bad input.
 
 ```sh
 echo '{"provider":"Bitwarden","item":"example","field":"api-token","picked":false,"origin":"local","agent":"Claude Code","command":"gh api user","query":"id: example:api-token","timeout_secs":5}' | target/release/imk-aac-panel

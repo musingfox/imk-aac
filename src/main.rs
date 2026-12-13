@@ -1,4 +1,5 @@
 mod bitwarden;
+mod gate;
 mod overlay;
 mod panel;
 mod picker;
@@ -14,10 +15,12 @@ use ap_client::{
     ConnectionStore, CredentialRequestReply, DefaultProxyClient, FingerprintVerificationReply,
     UserClient, UserClientNotification, UserClientRequest,
 };
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use bitwarden::{Found, UnlockError, Vault};
-use panel::{Outcome, Panel};
+use gate::Gated;
+use panel::Panel;
 use picker::Picker;
 use requester::Requester;
 use storage::{FileConnectionCache, FileIdentityStorage};
@@ -173,26 +176,17 @@ where
     }
 }
 
-/// The touch on immurok approves, as before; the panel can only deny, by its
-/// Deny button or when its countdown ends.
+/// The touch on immurok approves, as before. A failed touch (a misread finger)
+/// asks for another until the countdown ends; only the panel's Deny button or
+/// the countdown denies.
 async fn touch_approved(query: &str, found: &Found, requester: &Requester) -> bool {
     let summary = found.summary();
     info!(
         query,
         summary, "credential request; waiting for immurok touch"
     );
-    let mut imk = match overlay::imk_run(IMK, &summary)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) => {
-            error!(query, "cannot run {IMK}: {e}");
-            return false;
-        }
-    };
-    let mut panel = Panel::show(&panel::Request {
+    let deadline = Instant::now() + Duration::from_secs(TOUCH_TIMEOUT_SECS);
+    let panel = Panel::show(&panel::Request {
         provider: PROVIDER,
         item: &found.item,
         field: &found.field,
@@ -211,42 +205,29 @@ async fn touch_approved(query: &str, found: &Found, requester: &Requester) -> bo
         unlock: false,
     })
     .await;
-    loop {
-        tokio::select! {
-            status = imk.wait() => {
-                if let Some(p) = panel.take() {
-                    p.close().await;
-                }
-                return match status {
-                    Ok(status) if status.success() => {
-                        info!(query, "approved");
-                        true
-                    }
-                    Ok(status) => {
-                        warn!(query, code = ?status.code(), "denied");
-                        false
-                    }
-                    Err(e) => {
-                        error!(query, "cannot wait for {IMK}: {e}");
-                        false
-                    }
-                };
-            }
-            outcome = panel::outcome(&mut panel) => match outcome {
-                Outcome::Denied | Outcome::TimedOut => {
-                    let _ = imk.kill().await;
-                    if matches!(outcome, Outcome::Denied) {
-                        warn!(query, "denied by user");
-                    } else {
-                        warn!(query, "timed out");
-                    }
-                    return false;
-                }
-                Outcome::Failed(code) => {
-                    warn!(query, ?code, "approval panel failed; touch gate alone");
-                    panel = None;
-                }
-            },
+    let touch = |delay| {
+        let summary = summary.clone();
+        async move {
+            tokio::time::sleep(delay).await;
+            let status = overlay::imk_run(IMK, &summary)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?
+                .wait()
+                .await?;
+            Ok(if status.success() {
+                Ok(())
+            } else {
+                Err(status.code())
+            })
+        }
+    };
+    match gate::gate(query, touch, panel, deadline).await {
+        Gated::Approved(()) => true,
+        Gated::Denied | Gated::TimedOut => false,
+        Gated::Failed(e) => {
+            error!(query, "cannot run {IMK}: {e}");
+            false
         }
     }
 }

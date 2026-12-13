@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-// The request arrives on stdin, never argv, so other local processes cannot
-// read it from the process list.
+// The request arrives as the first line on stdin, never argv, so other local
+// processes cannot read it from the process list. Later lines are events.
 struct Request: Decodable {
     let provider, item, field: String
     let picked: Bool
@@ -20,7 +20,8 @@ enum Exit: Int32 {
     case badRequest = 3
 }
 
-guard let request = try? JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile()),
+guard let line = readLine(),
+      let request = try? JSONDecoder().decode(Request.self, from: Data(line.utf8)),
       request.timeout_secs > 0
 else {
     FileHandle.standardError.write(Data("imk-aac-panel: expected one JSON request on stdin\n".utf8))
@@ -40,18 +41,43 @@ let strings: [String: [String: String]] = [
                 "field": "欄位", "picked": "自動選擇", "command": "指令", "deny": "拒絕",
                 "left": "%d 秒後自動拒絕", "more": "點一下看完整指令",
                 "unlockTitle": "開機解鎖 Bitwarden 密碼庫", "unlockHint": "摸 immurok 取出主密碼來解鎖",
-                "key": "主密碼", "unlockLeft": "%d 秒後放棄這次解鎖"],
+                "key": "主密碼", "unlockLeft": "%d 秒後放棄這次解鎖",
+                "misread": "指紋辨識失敗（%d 次），請再摸一次"],
     "en": ["title": "%@ is asking for a secret", "titleAny": "An agent is asking for a secret", "from": "From",
            "remote": "Remote device", "ambiguous": "Can't tell", "hint": "Touch immurok to allow", "provider": "Provider", "item": "Item",
            "field": "Field", "picked": "Auto-picked", "command": "Command", "deny": "Deny",
            "left": "Denies in %d s", "more": "Click to see the full command",
            "unlockTitle": "Unlocking the Bitwarden vault", "unlockHint": "Touch immurok to release the master password",
-           "key": "Master password", "unlockLeft": "Gives up in %d s"],
+           "key": "Master password", "unlockLeft": "Gives up in %d s",
+           "misread": "Fingerprint not recognised (%d), touch again"],
 ]
 let table = strings[lang.hasPrefix("zh") ? "zh-Hant" : "en"]!
 func t(_ k: String) -> String { table[k]! }
 let title = unlocking ? t("unlockTitle")
     : origin == "local" && request.agent != nil ? String(format: t("title"), request.agent!) : t("titleAny")
+
+@Observable final class Status {
+    var misreads = 0
+}
+let status = Status()
+
+// Shown in place of the hint once a touch fails, so a misread finger is not
+// mistaken for a touch that never registered.
+struct Hint: View {
+    var body: some View {
+        if status.misreads == 0 {
+            Text(t(unlocking ? "unlockHint" : "hint")).font(.system(size: 12)).foregroundStyle(.secondary)
+        } else {
+            HStack(spacing: 4) {
+                Image(systemName: "xmark.circle.fill")
+                    .symbolEffect(.bounce, value: status.misreads)
+                Text(String(format: t("misread"), status.misreads))
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.red)
+        }
+    }
+}
 
 struct Knocking: View {
     @State private var ripple = false
@@ -167,7 +193,7 @@ struct Card: View {
                 Knocking()
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.system(size: 15, weight: .semibold))
-                    Text(t(unlocking ? "unlockHint" : "hint")).font(.system(size: 12)).foregroundStyle(.secondary)
+                    Hint()
                 }
                 Spacer(minLength: 0)
                 Button {
@@ -264,4 +290,11 @@ func fit(_ size: CGSize) {
 place(size0)
 panel.orderFrontRegardless()
 DispatchQueue.main.asyncAfter(deadline: .now() + total) { exit(Exit.timedOut.rawValue) }
+Thread.detachNewThread {
+    while let event = readLine() {
+        if event == "misread" {
+            DispatchQueue.main.async { status.misreads += 1 }
+        }
+    }
+}
 app.run()
